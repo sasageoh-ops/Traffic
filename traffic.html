@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Traffic Rider: Solo & Mabar</title>
+    <script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+    <style>
+        body { margin: 0; background: #222; overflow: hidden; font-family: 'Arial', sans-serif; touch-action: none; color: white; }
+        canvas { display: block; margin: 0 auto; background: #333; box-shadow: 0 0 20px rgba(0,0,0,0.5); }
+        #overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.85); display: flex; flex-direction: column; justify-content: center; align-items: center; z-index: 100; padding: 20px; box-sizing: border-box; }
+        .panel { background: #444; padding: 20px; border-radius: 15px; width: 100%; max-width: 300px; margin-bottom: 10px; }
+        button { width: 100%; padding: 12px; margin: 8px 0; border: none; border-radius: 8px; font-weight: bold; cursor: pointer; font-size: 16px; }
+        #btn-solo { background: #2ecc71; color: white; }
+        #btn-mabar { background: #3498db; color: white; }
+        #btn-start { background: #e74c3c; color: white; display: none; }
+        input { width: 90%; padding: 10px; margin: 10px 0; border-radius: 5px; border: none; text-align: center; }
+        #stats { position: absolute; top: 10px; width: 100%; text-align: center; pointer-events: none; font-weight: bold; font-size: 20px; text-shadow: 2px 2px black; }
+    </style>
+</head>
+<body>
+
+<div id="stats">Skor: <span id="scoreVal">0</span></div>
+
+<div id="overlay">
+    <h2>TRAFFIC RIDER</h2>
+    
+    <div class="panel" id="mode-selection">
+        <button id="btn-solo" onclick="startSolo()">MAIN SOLO</button>
+        <p>— ATAU MABAR —</p>
+        <p style="font-size: 12px;">ID Kamu: <b id="my-id">...</b></p>
+        <input type="text" id="join-id" placeholder="Masukkan ID Teman">
+        <button id="btn-mabar" onclick="startMabar()">HUBUNGKAN MABAR</button>
+    </div>
+
+    <button id="btn-start" onclick="initGame()">MULAI BALAPAN!</button>
+    <p id="status" style="font-size: 13px; color: #bbb;">Gunakan kemiringan HP untuk belok</p>
+</div>
+
+<canvas id="road"></canvas>
+
+<script>
+const canvas = document.getElementById('road');
+const ctx = canvas.getContext('2d');
+const scoreEl = document.getElementById('scoreVal');
+const myIdEl = document.getElementById('my-id');
+
+canvas.width = Math.min(window.innerWidth, 450);
+canvas.height = window.innerHeight;
+
+// --- State ---
+let peer, conn;
+let isMabar = false;
+let gameActive = false;
+let score = 0;
+let tilt = 0;
+let roadOffset = 0;
+let gameSpeed = 7;
+
+let player = { x: canvas.width/2 - 15, y: canvas.height - 150, w: 30, h: 60, color: '#f39c12' };
+let opponent = { x: -100, y: canvas.height - 150, w: 30, h: 60, color: '#3498db', active: false };
+let obstacles = [];
+
+// --- Inisialisasi PeerJS untuk Mabar ---
+peer = new Peer();
+peer.on('open', id => myIdEl.innerText = id);
+peer.on('connection', c => {
+    conn = c;
+    isMabar = true;
+    setupMabarUI();
+});
+
+function startMabar() {
+    const targetId = document.getElementById('join-id').value;
+    if(!targetId) return alert("Masukkan ID teman!");
+    conn = peer.connect(targetId);
+    isMabar = true;
+    setupMabarUI();
+}
+
+function setupMabarUI() {
+    document.getElementById('status').innerText = "Terhubung dengan teman!";
+    document.getElementById('btn-start').style.display = 'block';
+    document.getElementById('mode-selection').style.display = 'none';
+    opponent.active = true;
+    
+    conn.on('data', data => {
+        if(data.type === 'pos') opponent.x = data.x;
+        if(data.type === 'spawn') spawnCar(data.lane, data.color);
+    });
+}
+
+function startSolo() {
+    isMabar = false;
+    document.getElementById('btn-start').style.display = 'block';
+    document.getElementById('mode-selection').style.display = 'none';
+}
+
+// --- Logika Game ---
+function initGame() {
+    document.getElementById('overlay').style.display = 'none';
+    gameActive = true;
+    
+    // Aktifkan Gyro
+    if (typeof DeviceOrientationEvent.requestPermission === 'function') {
+        DeviceOrientationEvent.requestPermission().then(s => {
+            if(s === 'granted') window.addEventListener('deviceorientation', e => tilt = e.gamma);
+        });
+    } else {
+        window.addEventListener('deviceorientation', e => tilt = e.gamma);
+    }
+
+    if(!isMabar || (conn && conn.peerInitiator)) { 
+        setInterval(autoSpawn, 1500); 
+    }
+    animate();
+}
+
+function autoSpawn() {
+    if(!gameActive) return;
+    let lanes = [canvas.width*0.15, canvas.width*0.45, canvas.width*0.75];
+    let lane = lanes[Math.floor(Math.random() * lanes.length)];
+    let color = `hsl(${Math.random()*360}, 70%, 50%)`;
+    
+    spawnCar(lane, color);
+    if(isMabar && conn.open) {
+        conn.send({ type: 'spawn', lane: lane, color: color });
+    }
+}
+
+function spawnCar(lane, color) {
+    obstacles.push({ x: lane, y: -100, w: 40, h: 80, color: color });
+}
+
+function update() {
+    if(!gameActive) return;
+
+    // Gerak Player (Gyro)
+    if(Math.abs(tilt) > 2) player.x += tilt / 4;
+    player.x = Math.max(10, Math.min(canvas.width - player.w - 10, player.x));
+
+    // Kirim posisi ke teman
+    if(isMabar && conn.open) conn.send({ type: 'pos', x: player.x });
+
+    // Update Obstacles
+    obstacles.forEach((car, i) => {
+        car.y += gameSpeed * 0.7;
+        // Tabrakan
+        if(player.x < car.x + car.w && player.x + player.w > car.x &&
+           player.y < car.y + car.h && player.y + player.h > car.y) {
+            gameActive = false;
+            alert("GAME OVER! Skor: " + Math.floor(score/10));
+            location.reload();
+        }
+        if(car.y > canvas.height) obstacles.splice(i, 1);
+    });
+
+    score++;
+    roadOffset = (roadOffset + gameSpeed) % 60;
+}
+
+function draw() {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    
+    // Gambar Jalan
+    ctx.fillStyle = "#444";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.strokeStyle = "#fff"; ctx.setLineDash([30, 30]); ctx.lineDashOffset = -roadOffset;
+    ctx.strokeRect(canvas.width/3, 0, 1, canvas.height);
+    ctx.strokeRect(canvas.width*2/3, 0, 1, canvas.height);
+
+    // Rintangan
+    obstacles.forEach(car => {
+        ctx.fillStyle = car.color;
+        ctx.fillRect(car.x, car.y, car.w, car.h);
+    });
+
+    // Player
+    ctx.fillStyle = player.color;
+    ctx.fillRect(player.x, player.y, player.w, player.h);
+    ctx.fillStyle = "black"; ctx.fillRect(player.x+5, player.y+10, player.w-10, 15); // Helm
+
+    // Lawan (Mabar)
+    if(opponent.active) {
+        ctx.fillStyle = opponent.color;
+        ctx.fillRect(opponent.x, opponent.y, opponent.w, opponent.h);
+        ctx.fillStyle = "white"; ctx.fillRect(opponent.x+5, opponent.y+10, opponent.w-10, 15);
+    }
+}
+
+function animate() {
+    update();
+    draw();
+    if(gameActive) requestAnimationFrame(animate);
+}
+</script>
+</body>
+</html>
